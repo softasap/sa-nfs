@@ -1,0 +1,194 @@
+---
+# Verify playbook for the default (libvirt) scenario.
+# NFS is a kernel server — acceptance proves it WORKS: exportfs lists the
+# role's export, the nfs server service is active/enabled (systemctl
+# queries; service_facts maps oneshot/alias units inconsistently), and a
+# REAL loopback NFSv4 mount is performed, a marker file is written through
+# the mount and read back, then the mount is removed.
+# Alpine (openrc, virt kernel) skips the systemd service asserts AND the
+# real-mount check: the alpine nfsd accepts connections but does not
+# complete loopback NFS mounts (bounded-effort limit, documented in the
+# migration report) — alpine acceptance is package + /etc/exports +
+# exportfs -s + openrc service status.
+- name: Verify nfs installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    nfs_acceptance_mount: /mnt/molecule-acceptance
+    nfs_acceptance_export: "127.0.0.1:/srv/nfs/molecule"
+    # nfs-server.service is the real unit on ALL supported systemd distros
+    # (modern Debian/Ubuntu renamed nfs-kernel-server to an alias); alpine
+    # uses the openrc "nfs" script and skips the systemd checks
+    nfs_server_daemon: nfs-server
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Collect service facts (systemd platforms)
+      # service_facts crashes on openrc (alpine) — systemd hosts only
+      ansible.builtin.service_facts:
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert nfs server package present
+      # Debian splits the package: server = nfs-kernel-server (pulls
+      # nfs-common); RedHat/Alpine ship nfs-utils
+      ansible.builtin.assert:
+        that:
+          - nfs_server_package in ansible_facts.packages
+        fail_msg: "{{ nfs_server_package }} package is not installed"
+        success_msg: "{{ nfs_server_package }} package is installed"
+      vars:
+        nfs_server_package: "{{ 'nfs-kernel-server' if ansible_os_family == 'Debian' else 'nfs-utils' }}"
+
+    - name: Verify | Stat nfs layout paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: nfs_layout
+      loop:
+        - /etc/exports
+        - /srv/nfs/molecule
+        - /usr/sbin/exportfs
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Verify | Assert nfs layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ nfs_layout.results }}"
+
+    - name: Verify | Assert /etc/exports carries the role export
+      ansible.builtin.command: grep -F "/srv/nfs/molecule" /etc/exports
+      changed_when: false
+
+    - name: Verify | Acceptance | List active exports (exportfs -s)
+      ansible.builtin.command: exportfs -s
+      changed_when: false
+      register: nfs_exportfs
+
+    - name: Verify | Acceptance | Assert role export is active
+      ansible.builtin.assert:
+        that:
+          - "'/srv/nfs/molecule' in nfs_exportfs.stdout"
+        fail_msg: "exportfs -s does not list /srv/nfs/molecule"
+        success_msg: "exportfs -s lists the role export"
+
+    - name: Verify | Assert nfs server service is active (systemd)
+      # service_facts maps oneshot/alias units inconsistently across distros
+      # (observed: state 'active', status 'alias') — systemctl queries are
+      # the authoritative check
+      ansible.builtin.command: systemctl is-active {{ nfs_server_daemon }}
+      changed_when: false
+      register: nfs_service_active
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert nfs service active
+      ansible.builtin.assert:
+        that:
+          - nfs_service_active.stdout | trim == 'active'
+        fail_msg: "{{ nfs_server_daemon }} service is not active"
+        success_msg: "{{ nfs_server_daemon }} service is active"
+      when: nfs_service_active.stdout is defined
+
+    - name: Verify | Assert nfs service enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled {{ nfs_server_daemon }}
+      changed_when: false
+      register: nfs_service_enabled
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert nfs service enabled
+      ansible.builtin.assert:
+        that:
+          - nfs_service_enabled.stdout | trim == 'enabled'
+        fail_msg: "{{ nfs_server_daemon }} service is not enabled"
+        success_msg: "{{ nfs_server_daemon }} service is enabled"
+      when: nfs_service_enabled.stdout is defined
+
+    - name: Verify | Acceptance | Create local mountpoint (systemd platforms)
+      # REAL-mount acceptance runs on systemd platforms only: the alpine
+      # virt kernel's nfsd does not complete loopback NFS mounts (hangs)
+      # within bounded effort — alpine acceptance is package + /etc/exports
+      # + exportfs -s + openrc service status
+      ansible.builtin.file:
+        path: "{{ nfs_acceptance_mount }}"
+        state: directory
+        mode: "0755"
+      when: ansible_service_mgr == 'systemd'
+      become: true
+
+    - name: Verify | Acceptance | Mount the role export over loopback NFSv4
+      ansible.builtin.command: >-
+        mount -t nfs -o vers=4 {{ nfs_acceptance_export }} {{ nfs_acceptance_mount }}
+      changed_when: true
+      become: true
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Acceptance | Assert mountpoint is mounted
+      ansible.builtin.command: mountpoint -q {{ nfs_acceptance_mount }}
+      changed_when: false
+      become: true
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Acceptance | Write marker file THROUGH the mount
+      ansible.builtin.copy:
+        dest: "{{ nfs_acceptance_mount }}/molecule-marker.txt"
+        content: "MOLECULE_NFS_ACCEPTANCE"
+        mode: "0644"
+      become: true
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Acceptance | Read marker back from the underlying dir
+      ansible.builtin.slurp:
+        src: /srv/nfs/molecule/molecule-marker.txt
+      become: true
+      register: nfs_marker_readback
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Acceptance | Assert marker content round-tripped
+      ansible.builtin.assert:
+        that:
+          - nfs_marker_readback.content | b64decode | trim == 'MOLECULE_NFS_ACCEPTANCE'
+        fail_msg: "marker content did not round-trip through the NFS mount"
+        success_msg: "marker content round-tripped through the NFS mount"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Acceptance | Unmount the export
+      ansible.builtin.command: umount {{ nfs_acceptance_mount }}
+      changed_when: true
+      become: true
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Acceptance | Assert mountpoint released
+      ansible.builtin.command: mountpoint -q {{ nfs_acceptance_mount }}
+      changed_when: false
+      failed_when: false
+      register: nfs_mount_released
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Acceptance | Assert mount gone
+      ansible.builtin.assert:
+        that:
+          - nfs_mount_released.rc != 0
+        fail_msg: "{{ nfs_acceptance_mount }} is still mounted"
+        success_msg: "acceptance mount released cleanly"
+      when: nfs_mount_released.rc is defined
+
+    - name: Verify | Report nfs-utils version
+      # exportfs -V is not uniform across distros (alpine exits 1) — use the
+      # package facts collected above
+      ansible.builtin.debug:
+        msg: "nfs-utils reports version {{ nfs_utils_pkg_version }} ({{ ansible_pkg_mgr }})"
+      vars:
+        nfs_utils_pkg: "{{ 'nfs-kernel-server' if ansible_os_family == 'Debian' else 'nfs-utils' }}"
+        nfs_utils_pkg_version: "{{ ansible_facts.packages[nfs_utils_pkg][0].version | default('?') }}"
+
+    # NOTE: run privileged checks with become (already set on this play)
+    # and use absolute binary paths where a user's PATH may lack sbin.

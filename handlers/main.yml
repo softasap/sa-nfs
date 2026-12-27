@@ -1,2 +1,12 @@
 ---
 # handlers file for sa-nfs
+- name: NFS | Re-export nfs
+  # exportfs -ra re-reads /etc/exports and updates the kernel export table
+  # live — the proper nfs admin action for export changes (a full daemon
+  # restart is unreliable on alpine, where the openrc script cannot stop
+  # the kernel nfsd threads cleanly). Skipped in containers (docker_test) —
+  # nfsd needs kernel support.
+  ansible.builtin.command: exportfs -ra
+  changed_when: true
+  become: true
+  when: docker_test is not defined

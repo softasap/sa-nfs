@@ -1,0 +1,57 @@
+---
+# Verify playbook for the docker scenario (what CI runs).
+# Containers share the HOST kernel — nfsd must NOT run in containers
+# (host-isolation rule), so service tasks are skipped via docker_test and
+# `exportfs` (which talks to the kernel nfsd export table) is
+# default-scenario-only. Docker acceptance: package + /etc/exports content
+# + config layout.
+- name: Verify nfs installation (docker)
+  hosts: all
+  gather_facts: true
+  become: true
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert nfs server package present
+      # Debian splits the package: server = nfs-kernel-server (pulls
+      # nfs-common); RedHat/Alpine ship nfs-utils
+      ansible.builtin.assert:
+        that:
+          - nfs_server_package in ansible_facts.packages
+        fail_msg: "{{ nfs_server_package }} package is not installed"
+        success_msg: "{{ nfs_server_package }} package is installed"
+      vars:
+        nfs_server_package: "{{ 'nfs-kernel-server' if ansible_os_family == 'Debian' else 'nfs-utils' }}"
+
+    - name: Verify | Stat nfs layout paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: nfs_layout
+      loop:
+        - /etc/exports
+        - /srv/nfs/molecule
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Verify | Assert nfs layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ nfs_layout.results }}"
+
+    - name: Verify | Assert /etc/exports carries the role export
+      ansible.builtin.command: grep -F "/srv/nfs/molecule" /etc/exports
+      changed_when: false
+      register: nfs_exports_content
+
+    - name: Verify | Show the export line
+      ansible.builtin.debug:
+        msg: "/etc/exports: {{ nfs_exports_content.stdout | trim }}"
