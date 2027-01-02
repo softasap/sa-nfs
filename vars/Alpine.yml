@@ -1,0 +1,3 @@
+---
+# alpine: openrc initscript from nfs-utils-openrc
+nfs_server_daemon: nfs

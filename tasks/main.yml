@@ -1,2 +1,15 @@
 ---
 # tasks file for sa-nfs
+- name: NFS | Include OS-specific variables.
+  ansible.builtin.include_vars: "{{ item }}"
+  with_first_found:
+    - files:
+        - "{{ ansible_distribution }}.yml"
+        - "{{ ansible_os_family }}-{{ ansible_distribution_major_version }}.yml"
+        - "{{ ansible_os_family }}.yml"
+  tags:
+    - always
+    - nfs
+
+- name: NFS | Include nfs installation tasks
+  ansible.builtin.include_tasks: tasks_nfs.yml

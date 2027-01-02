@@ -1,71 +1,109 @@
 ---
-  - name: NFS | Include OS-specific variables.
-    include_vars: "{{ item }}"
-    with_first_found:
-      - files:
-          - "{{ ansible_distribution }}.yml"
-          - "{{ ansible_os_family }}-{{ ansible_distribution_major_version }}.yml"
-          - "{{ ansible_os_family }}.yml"
-    tags:
-      - always
-      - nfs
+#  sa-nfs: NFS server from the distro repositories (apt / dnf via RedHat
+#  family vars / apk via Alpine), /etc/exports templated from nfs_exports,
+#  kernel nfs-server service managed with restart via handler.
+#  NOTE: containers (docker_test) get package + /etc/exports only — nfsd
+#  needs kernel support and containers share the HOST kernel.
 
-  - block:
+- name: NFS | Ensure utilities are installed (RedHat)
+  ansible.builtin.package:
+    name: nfs-utils
+    state: present
+  when: ansible_os_family == 'RedHat'
+  become: true
+  tags:
+    - nfs
 
-      - name: NFS | Ensure utilities are installed.
-        package: name=nfs-utils state=present
-        become: yes
-        tags:
-          - nfs
+- name: NFS | Ensure rpcbind is running as configured (RedHat)
+  ansible.builtin.service:
+    name: rpcbind
+    state: "{{ nfs_rpcbind_state }}"
+    enabled: "{{ nfs_rpcbind_enabled }}"
+  when: ansible_os_family == 'RedHat'
+  become: true
+  tags:
+    - nfs
 
-      - name: NFS | Ensure rpcbind is running as configured.
-        service:
-          name: rpcbind
-          state: "{{ nfs_rpcbind_state }}"
-          enabled: "{{ nfs_rpcbind_enabled }}"
-        become: yes
-        tags:
-          - nfs
+- name: NFS | Ensure utilities are installed (Debian)
+  ansible.builtin.apt:
+    name:
+      - nfs-common
+      - nfs-kernel-server
+    state: present
+  when: ansible_os_family == 'Debian'
+  become: true
+  tags:
+    - nfs
 
-    when: ansible_os_family == 'RedHat'
+- name: NFS | Ensure utilities are installed (Alpine)
+  # nfs-utils-openrc (pulled as a subpackage) provides the openrc initscripts
+  ansible.builtin.package:
+    name: nfs-utils
+    state: present
+  when: ansible_os_family == 'Alpine'
+  become: true
+  tags:
+    - nfs
 
-  - block:
+- name: NFS | Open nfs service in firewalld (EL)
+  # NFSv4 needs 2049/tcp; loopback is NOT exempt from firewalld's default
+  # reject on EL9 (verified), so the localhost acceptance mount needs it
+  ansible.builtin.command: systemctl is-active firewalld  # noqa: command-instead-of-module
+  register: nfs_firewalld_active
+  changed_when: false
+  failed_when: false
+  when: ansible_os_family == 'RedHat'
+  tags:
+    - nfs
 
-      - name: NFS | Ensure utilities are installed.
-        apt:
-          name:
-            - nfs-common
-            - nfs-kernel-server
-          state: present
-        become: yes
-        tags:
-          - nfs
+- name: NFS | Open nfs service in firewalld
+  ansible.posix.firewalld:
+    service: nfs
+    permanent: true
+    immediate: true
+    state: enabled
+  when:
+    - ansible_os_family == 'RedHat'
+    - nfs_firewalld_active.rc is defined
+    - nfs_firewalld_active.rc == 0
+  become: true
+  tags:
+    - nfs
 
+- name: NFS | Ensure directories to export exist
+  ansible.builtin.file:
+    path: "{{ item.strip().split()[0] }}"
+    state: directory
+    mode: '0755'
+  loop: "{{ nfs_exports | default([]) }}"
+  become: true
+  tags:
+    - nfs
 
-    when: ansible_os_family == 'Debian'
+- name: NFS | Template exports file
+  ansible.builtin.template:
+    src: exports.j2
+    dest: /etc/exports
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify: NFS | Re-export nfs
+  tags:
+    - nfs
 
-  - name: NFS | Ensure directories to export exist
-    file: 'path="{{ item.strip().split()[0] }}" state=directory'
-    with_items: "{{ nfs_exports | default([]) }}"
-    become: yes
-    tags:
-      - nfs
-
-
-  - name: NFS | template exports file.
-    template:
-      src: exports.j2
-      dest: /etc/exports
-      owner: root
-      group: root
-      mode: 0644
-    become: yes
-    tags:
-      - nfs
-
-  - name: NFS | Ensure nfs is running.
-    service: "name={{ nfs_server_daemon }} state=restarted enabled=yes"
-    when: nfs_exports|length and docker_test is not defined
-    become: yes
-    tags:
-      - nfs
+- name: NFS | Ensure nfs server is started and enabled
+  ansible.builtin.service:
+    name: "{{ nfs_server_daemon }}"
+    state: started
+    enabled: true
+  retries: 3
+  delay: 10
+  register: nfs_service
+  until: nfs_service is not failed
+  when:
+    - nfs_exports | length
+    - docker_test is not defined
+  become: true
+  tags:
+    - nfs

@@ -12,3 +12,14 @@ def test_hosts_file(host):
     assert f.exists
     assert f.user == 'root'
     assert f.group == 'root'
+
+
+def test_nfs_utils_installed(host):
+    assert host.package('nfs-utils').is_installed
+
+
+def test_exports_file(host):
+    exports = host.file('/etc/exports')
+
+    assert exports.exists
+    assert '/srv/nfs/molecule' in exports.content_string
