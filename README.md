@@ -1,7 +1,7 @@
 sa-nfs
 ======
 
-[![Build Status](https://github.com/softasap/sa-nfs/workflows/CI/badge.svg?event=push)](https://github.com/softasap/sa-nfs/actions?query=workflow%3ACI)
+[![Build Status](https://github.com/softasap/sa-nfs/workflows/CI/badge.svg)](https://github.com/softasap/sa-nfs/actions?query=workflow%3ACI)
 
 Installs the NFS server from the distro repositories (apt on Debian/Ubuntu,
 nfs-utils on EL from BaseOS, apk on Alpine), templates `/etc/exports` from
